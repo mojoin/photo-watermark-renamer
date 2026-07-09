@@ -1,10 +1,10 @@
-"""照片文字改名工具 - 百度 OCR 版
+"""照片文字改名工具 - RapidOCR 本地版
 
 核心改进（相比旧版）：
-- 整图发百度 OCR，不预处理（HSV 颜色提取反而破坏字形信息）
+- 整图发 RapidOCR（ONNXRuntime）本地识别，不预处理（HSV 颜色提取反而破坏字形信息）
 - 多特征评分筛选水印行（覆盖"街路号"和"大厦201"等格式）
 - UI 显示所有识别行，支持手动确认/修改
-- 无需 tesseract 目录，打包后约 15MB
+- 纯本地推理，无需联网、免 Key、无限额、永久免费
 """
 
 import os
@@ -15,8 +15,8 @@ from pathlib import Path
 from io import BytesIO
 from PIL import Image
 
-from baidu_ocr import (
-    BaiduOCRConfig, get_client,
+from ocr_engine import (
+    get_client, get_engine_status,
     select_watermark_line, sanitize_filename,
 )
 
@@ -75,101 +75,6 @@ def rename_image_file(image_path, new_name, **sanitize_kwargs):
 
 
 # ──────────────────────────────────────────────
-# 百度 OCR 设置弹窗
-# ──────────────────────────────────────────────
-class BaiduOCRSettingsDialog:
-    """百度 OCR Key 设置弹窗"""
-
-    def __init__(self, parent):
-        self.result = False
-        self.dialog = tk.Toplevel(parent)
-        self.dialog.title('百度 OCR 设置')
-        self.dialog.geometry('480x300')
-        self.dialog.resizable(False, False)
-        self.dialog.transient(parent)
-        self.dialog.grab_set()
-        self.dialog.protocol('WM_DELETE_WINDOW', self._on_cancel)
-        self._center_on(parent)
-        self._build_ui()
-
-        # 加载现有配置
-        cfg = BaiduOCRConfig.load()
-        if cfg:
-            self.app_id_var.set(cfg.get('APP_ID', ''))
-            self.api_key_var.set(cfg.get('API_KEY', ''))
-            self.secret_key_var.set(cfg.get('SECRET_KEY', ''))
-
-        self.dialog.wait_window()
-
-    def _center_on(self, parent):
-        parent.update_idletasks()
-        pw, ph = parent.winfo_width(), parent.winfo_height()
-        px, py = parent.winfo_rootx(), parent.winfo_rooty()
-        self.dialog.update_idletasks()
-        dw, dh = self.dialog.winfo_width(), self.dialog.winfo_height()
-        x = px + (pw - dw) // 2
-        y = py + (ph - dh) // 2
-        self.dialog.geometry(f'+{x}+{y}')
-
-    def _build_ui(self):
-        main = ttk.Frame(self.dialog, padding=15)
-        main.pack(fill=tk.BOTH, expand=True)
-
-        ttk.Label(main, text='在百度智能云控制台获取以下信息（文字识别 → 创建应用）：',
-                  foreground='gray').pack(anchor=tk.W, pady=(0, 8))
-
-        # AppID
-        row1 = ttk.Frame(main)
-        row1.pack(fill=tk.X, pady=3)
-        ttk.Label(row1, text='AppID:', width=12).pack(side=tk.LEFT)
-        self.app_id_var = tk.StringVar()
-        ttk.Entry(row1, textvariable=self.app_id_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        # API Key
-        row2 = ttk.Frame(main)
-        row2.pack(fill=tk.X, pady=3)
-        ttk.Label(row2, text='API Key:', width=12).pack(side=tk.LEFT)
-        self.api_key_var = tk.StringVar()
-        ttk.Entry(row2, textvariable=self.api_key_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        # Secret Key
-        row3 = ttk.Frame(main)
-        row3.pack(fill=tk.X, pady=3)
-        ttk.Label(row3, text='Secret Key:', width=12).pack(side=tk.LEFT)
-        self.secret_key_var = tk.StringVar()
-        ttk.Entry(row3, textvariable=self.secret_key_var, show='*').pack(
-            side=tk.LEFT, fill=tk.X, expand=True)
-
-        # 提示
-        hint = ttk.Label(main, text=(
-            '• 通用文字识别（标准版）免费额度：每天 5 万次\n'
-            '• Key 保存在本地 baidu_ocr_config.json，不会上传\n'
-            '• 填好后点击"保存"，程序会自动验证并缓存 token'
-        ), foreground='gray', justify=tk.LEFT)
-        hint.pack(anchor=tk.W, pady=(10, 5))
-
-        # 按钮
-        btn_frame = ttk.Frame(main)
-        btn_frame.pack(fill=tk.X, pady=(8, 0))
-        ttk.Button(btn_frame, text='保存', command=self._on_save).pack(side=tk.RIGHT, padx=4)
-        ttk.Button(btn_frame, text='取消', command=self._on_cancel).pack(side=tk.RIGHT, padx=4)
-
-    def _on_save(self):
-        api_key = self.api_key_var.get().strip()
-        secret_key = self.secret_key_var.get().strip()
-        app_id = self.app_id_var.get().strip()
-        if not api_key or not secret_key:
-            messagebox.showwarning('提示', '请填写 API Key 和 Secret Key', parent=self.dialog)
-            return
-        BaiduOCRConfig.save(api_key, secret_key, app_id)
-        self.result = True
-        self.dialog.destroy()
-
-    def _on_cancel(self):
-        self.dialog.destroy()
-
-
-# ──────────────────────────────────────────────
 # 主界面
 # ──────────────────────────────────────────────
 class PhotoRenamerApp:
@@ -177,7 +82,7 @@ class PhotoRenamerApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title('照片水印文字重命名工具 - 百度OCR版')
+        self.root.title('照片水印文字重命名工具 - RapidOCR本地版')
         self.root.geometry('1180x800')
         self.root.minsize(980, 660)
 
@@ -209,6 +114,9 @@ class PhotoRenamerApp:
         self._center_window()
         self._update_ocr_status()
 
+        # 后台预热引擎（首次识别更快）
+        threading.Thread(target=self._warmup_engine, daemon=True).start()
+
     def _center_window(self):
         self.root.update_idletasks()
         w = self.root.winfo_width()
@@ -226,7 +134,7 @@ class PhotoRenamerApp:
         self.root.grid_rowconfigure(3, weight=1)
         self.root.grid_columnconfigure(0, weight=1)
 
-        # ── 顶部：文件夹选择 + 设置 ──
+        # ── 顶部：文件夹选择 ──
         top_frame = ttk.LabelFrame(self.root, text='选择文件夹', padding=10)
         top_frame.grid(row=0, column=0, sticky='ew', padx=10, pady=(10, 5))
 
@@ -239,14 +147,14 @@ class PhotoRenamerApp:
         self.select_btn = ttk.Button(path_frame, text='选择文件夹', command=self._select_folder)
         self.select_btn.pack(side=tk.LEFT, padx=(0, 5))
 
-        self.settings_btn = ttk.Button(path_frame, text='百度OCR设置', command=self._open_settings)
-        self.settings_btn.pack(side=tk.LEFT)
+        self.check_btn = ttk.Button(path_frame, text='检测引擎', command=self._check_engine)
+        self.check_btn.pack(side=tk.LEFT)
 
         self.ocr_status_label = tk.Label(top_frame, text='', font=('', 9), fg='gray')
         self.ocr_status_label.pack(anchor=tk.W, pady=(5, 0))
 
         ttk.Label(top_frame,
-                  text='支持格式: JPG / PNG / BMP / TIFF / WebP  |  整图识别，无需预处理',
+                  text='支持格式: JPG / PNG / BMP / TIFF / WebP  |  RapidOCR 本地识别，离线免Key',
                   foreground='gray').pack(anchor=tk.W)
 
         # ── 中部：左右分栏 ──
@@ -383,21 +291,41 @@ class PhotoRenamerApp:
         log_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
     # ──────────────────────────────────────────
-    # OCR 状态与设置
+    # OCR 引擎状态
     # ──────────────────────────────────────────
     def _update_ocr_status(self):
-        if BaiduOCRConfig.is_configured():
-            self.ocr_status_label.config(
-                text=f'百度OCR已配置 (Key: {BaiduOCRConfig.masked_key()})', fg='green')
+        status = get_engine_status()
+        if status['available']:
+            self.ocr_status_label.config(text=status['message'], fg='green')
         else:
-            self.ocr_status_label.config(
-                text='百度OCR未配置，请点击"百度OCR设置"填写Key', fg='red')
+            self.ocr_status_label.config(text=status['message'], fg='red')
 
-    def _open_settings(self):
-        dialog = BaiduOCRSettingsDialog(self.root)
-        if dialog.result:
-            self._update_ocr_status()
-            self._log('百度OCR配置已保存')
+    def _check_engine(self):
+        """手动重新检测引擎状态"""
+        self.ocr_status_label.config(text='正在检测引擎...', fg='#0066cc')
+        self.root.update_idletasks()
+
+        def _do():
+            status = get_engine_status()
+            self.root.after(0, lambda: self._on_engine_checked(status))
+
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _on_engine_checked(self, status):
+        if status['available']:
+            self.ocr_status_label.config(text=status['message'], fg='green')
+            self._log('引擎检测完成: 已就绪')
+        else:
+            self.ocr_status_label.config(text=status['message'], fg='red')
+            self._log(f'引擎检测完成: {status["message"]}')
+
+    def _warmup_engine(self):
+        """后台预热引擎，首次识别更快"""
+        try:
+            get_client().is_ready()
+            self.root.after(0, self._update_ocr_status)
+        except Exception:
+            self.root.after(0, self._update_ocr_status)
 
     # ──────────────────────────────────────────
     # 日志
@@ -533,11 +461,12 @@ class PhotoRenamerApp:
     # 预览识别（线程）
     # ──────────────────────────────────────────
     def _preview_recognize(self, img_path):
-        if not BaiduOCRConfig.is_configured():
-            messagebox.showwarning('提示', '请先在"百度OCR设置"里填写Key')
+        status = get_engine_status()
+        if not status['available']:
+            messagebox.showerror('错误', status['message'])
             return
 
-        self.preview_hint.config(text='正在识别...', foreground='#0066cc')
+        self.preview_hint.config(text='正在识别...（首次需加载模型，请稍候）', foreground='#0066cc')
         self._clear_lines_tree()
         self.edit_var.set('')
         self.root.update_idletasks()
@@ -609,14 +538,15 @@ class PhotoRenamerApp:
         if not self.image_files:
             messagebox.showwarning('提示', '请先选择包含照片的文件夹')
             return
-        if not BaiduOCRConfig.is_configured():
-            messagebox.showerror('错误', '百度OCR未配置，请先点击"百度OCR设置"填写Key')
+        status = get_engine_status()
+        if not status['available']:
+            messagebox.showerror('错误', status['message'])
             return
 
         self.is_running = True
         self.start_btn.config(text='处理中...', state=tk.DISABLED)
         self.select_btn.config(state=tk.DISABLED)
-        self.settings_btn.config(state=tk.DISABLED)
+        self.check_btn.config(state=tk.DISABLED)
         self.progress['value'] = 0
         self.progress['maximum'] = len(self.image_files)
         self.stats = {'success': 0, 'skip': 0, 'error': 0}
@@ -706,7 +636,7 @@ class PhotoRenamerApp:
     def _reset_ui(self):
         self.start_btn.config(text='开始识别并重命名', state=tk.NORMAL)
         self.select_btn.config(state=tk.NORMAL)
-        self.settings_btn.config(state=tk.NORMAL)
+        self.check_btn.config(state=tk.NORMAL)
         self.status_label.config(text='处理完成')
         self._log('所有图片处理完成！')
 
@@ -722,11 +652,12 @@ def main():
     root = tk.Tk()
     PhotoRenamerApp(root)
 
-    if not BaiduOCRConfig.is_configured():
+    status = get_engine_status()
+    if not status['available']:
         messagebox.showinfo('提示',
             '欢迎使用照片水印文字重命名工具！\n\n'
-            '首次使用请点击"百度OCR设置"填写Key。\n'
-            '（百度智能云通用文字识别，每天免费5万次）')
+            '当前使用 RapidOCR 本地引擎（离线·免Key·无限额）。\n'
+            f'引擎状态: {status["message"]}')
 
     root.mainloop()
 

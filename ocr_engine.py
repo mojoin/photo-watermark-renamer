@@ -1,243 +1,163 @@
-"""百度 OCR 模块
+"""OCR 引擎模块 - RapidOCR-ONNXRuntime 本地方案
 
-封装百度智能云通用文字识别 API：
-- 配置管理（API Key / Secret Key）
-- access_token 缓存（30 天有效，本地持久化）
-- 整图识别（不预处理，返回所有文字行 + 坐标）
-- 水印行评分筛选（多特征综合打分，覆盖"街路号"和"大厦201"等格式）
+封装 RapidOCR（基于 PaddleOCR 模型转 ONNX）：
+- 纯本地推理，无需联网、无需 API Key、无限额、永久免费
+- 模型打包在 wheel 内，安装即用，无需联网下载
+- 整图识别，返回所有文字行 + 坐标（接口与旧百度方案兼容）
+- 水印行评分筛选（多特征综合打分，覆盖"街路号""大厦201"等格式）
 - 文件名清理（sanitize_filename）
 """
 
-import os
-import sys
 import re
-import json
-import time
-import base64
-from pathlib import Path
-from io import BytesIO
-
-try:
-    import requests
-except ImportError:
-    requests = None
+import threading
 
 from PIL import Image
 
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
-# ──────────────────────────────────────────────
-# 路径常量
-# ──────────────────────────────────────────────
-if getattr(sys, 'frozen', False):
-    # PyInstaller 打包后，配置放在 exe 同级目录
-    _BASE_DIR = Path(os.path.dirname(sys.executable))
-else:
-    _BASE_DIR = Path(__file__).parent
-
-CONFIG_FILE = _BASE_DIR / 'baidu_ocr_config.json'
-TOKEN_CACHE_FILE = _BASE_DIR / 'baidu_token_cache.json'
+try:
+    from rapidocr_onnxruntime import RapidOCR
+except ImportError:
+    RapidOCR = None
 
 
 # ──────────────────────────────────────────────
-# 百度 API 端点
+# 坐标转换
 # ──────────────────────────────────────────────
-TOKEN_URL = 'https://aip.baidubce.com/oauth/2.0/token'
-OCR_URL = 'https://aip.baidubce.com/rest/2.0/ocr/v1/general'
-
-
-# ──────────────────────────────────────────────
-# 配置管理
-# ──────────────────────────────────────────────
-class BaiduOCRConfig:
-    """百度 OCR 配置管理（读写 baidu_ocr_config.json）"""
-
-    @staticmethod
-    def load():
-        """加载配置，返回 dict 或 None"""
-        if CONFIG_FILE.exists():
-            try:
-                with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                    cfg = json.load(f)
-                if cfg.get('API_KEY') and cfg.get('SECRET_KEY'):
-                    return cfg
-            except Exception:
-                pass
-        return None
-
-    @staticmethod
-    def save(api_key, secret_key, app_id=''):
-        """保存配置"""
-        cfg = {
-            'APP_ID': app_id,
-            'API_KEY': api_key,
-            'SECRET_KEY': secret_key,
-        }
-        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
-
-    @staticmethod
-    def is_configured():
-        """是否已配置"""
-        return BaiduOCRConfig.load() is not None
-
-    @staticmethod
-    def masked_key():
-        """返回脱敏的 API Key（用于 UI 显示）"""
-        cfg = BaiduOCRConfig.load()
-        if not cfg:
-            return ''
-        k = cfg.get('API_KEY', '')
-        if len(k) <= 8:
-            return k
-        return f'{k[:4]}***{k[-4:]}'
+def _box_to_location(box):
+    """把 RapidOCR 的四点框 [[x1,y1],...] 转成 {left,top,width,height}"""
+    xs = [p[0] for p in box]
+    ys = [p[1] for p in box]
+    left = min(xs)
+    top = min(ys)
+    return {
+        'left': int(left),
+        'top': int(top),
+        'width': int(max(xs) - left),
+        'height': int(max(ys) - top),
+    }
 
 
 # ──────────────────────────────────────────────
-# 百度 OCR 客户端
+# RapidOCR 客户端
 # ──────────────────────────────────────────────
-class BaiduOCRClient:
-    """百度 OCR 客户端（带 token 缓存）"""
+class RapidOCRClient:
+    """RapidOCR 客户端（懒加载引擎，线程安全）"""
 
     def __init__(self):
-        self._access_token = None
-        self._token_expire = 0
+        self._engine = None
+        self._lock = threading.Lock()
+        self._load_error = None
 
-    def _get_access_token(self):
-        """获取 access_token（内存缓存 → 文件缓存 → 重新请求）"""
-        # 1. 内存缓存
-        if self._access_token and time.time() < self._token_expire - 3600:
-            return self._access_token
-
-        # 2. 文件缓存
-        if TOKEN_CACHE_FILE.exists():
+    def _ensure_engine(self):
+        """懒加载创建引擎（线程安全）"""
+        if self._engine is not None:
+            return self._engine
+        with self._lock:
+            if self._engine is not None:
+                return self._engine
+            if RapidOCR is None:
+                raise RuntimeError(
+                    '未安装 rapidocr-onnxruntime，请在 venv 中运行: '
+                    'pip install rapidocr-onnxruntime')
+            if np is None:
+                raise RuntimeError('未安装 numpy，请重新安装 rapidocr-onnxruntime')
             try:
-                with open(TOKEN_CACHE_FILE, 'r', encoding='utf-8') as f:
-                    cache = json.load(f)
-                token = cache.get('access_token')
-                expire = cache.get('expire', 0)
-                if token and time.time() < expire - 3600:
-                    self._access_token = token
-                    self._token_expire = expire
-                    return token
-            except Exception:
-                pass
+                # 默认 CPU 推理，中英文模型已内置
+                self._engine = RapidOCR()
+                return self._engine
+            except Exception as e:
+                self._load_error = str(e)
+                raise RuntimeError(f'RapidOCR 引擎初始化失败: {e}')
 
-        # 3. 重新请求
-        cfg = BaiduOCRConfig.load()
-        if not cfg:
-            raise RuntimeError('百度 OCR 未配置，请先在设置里填写 API Key 和 Secret Key')
-
-        if requests is None:
-            raise RuntimeError('缺少 requests 库，请运行: pip install requests')
-
-        params = {
-            'grant_type': 'client_credentials',
-            'client_id': cfg['API_KEY'],
-            'client_secret': cfg['SECRET_KEY'],
-        }
-        resp = requests.post(TOKEN_URL, params=params, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-
-        if 'access_token' not in data:
-            err = data.get('error_description') or data.get('error', '未知错误')
-            raise RuntimeError(f'获取 access_token 失败: {err}')
-
-        self._access_token = data['access_token']
-        self._token_expire = time.time() + data.get('expires_in', 2592000)
-
-        # 写入文件缓存
+    def is_ready(self):
+        """引擎是否可用（尝试初始化）"""
         try:
-            with open(TOKEN_CACHE_FILE, 'w', encoding='utf-8') as f:
-                json.dump({
-                    'access_token': self._access_token,
-                    'expire': self._token_expire,
-                }, f)
+            self._ensure_engine()
+            return True
         except Exception:
-            pass
+            return False
 
-        return self._access_token
-
-    def recognize(self, image_path_or_pil, max_side=2000, quality=88):
+    def recognize(self, image_path_or_pil):
         """
         识别整张图片，返回所有文字行
 
         Args:
             image_path_or_pil: 图片路径(str) 或 PIL.Image 对象
-            max_side: 最长边限制（超过则缩放，避免超过百度 4MB 限制）
-            quality: JPEG 压缩质量
 
         Returns:
-            [{'text': str, 'location': {'top','left','width','height'}}]
+            [{'text': str, 'location': {'left','top','width','height'}}]
 
         Raises:
-            RuntimeError: 配置缺失、网络错误、API 错误等
+            RuntimeError: 引擎未安装或初始化失败
         """
-        token = self._get_access_token()
+        engine = self._ensure_engine()
 
-        # 编码图片为 base64
+        # 准备输入：RapidOCR 接受路径或 numpy 数组
         if isinstance(image_path_or_pil, str):
-            img = Image.open(image_path_or_pil)
+            img_input = image_path_or_pil
         else:
             img = image_path_or_pil
+            if img.mode != 'RGB':
+                img = img.convert('RGB')
+            img_input = np.array(img)
 
-        if img.mode != 'RGB':
-            img = img.convert('RGB')
+        result, elapse = engine(img_input)
 
-        w, h = img.size
-        if max(w, h) > max_side:
-            scale = max_side / max(w, h)
-            img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        if not result:
+            return []
 
-        buf = BytesIO()
-        img.save(buf, format='JPEG', quality=quality)
-        img_b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
-
-        params = {
-            'access_token': token,
-            'image': img_b64,
-            'language_type': 'CHN_ENG',      # 中英混合
-            'detect_direction': 'true',       # 自动检测方向
-            'detect_language': 'false',
-            'probability': 'false',
-        }
-        headers = {'Content-Type': 'application/x-www-form-urlencoded'}
-        resp = requests.post(OCR_URL, data=params, headers=headers, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-
-        if 'error_code' in data:
-            code = data.get('error_code')
-            msg = data.get('error_msg', '')
-            # token 失效（110、111），清缓存重试一次
-            if code in (110, 111):
-                self._access_token = None
-                if TOKEN_CACHE_FILE.exists():
-                    try:
-                        TOKEN_CACHE_FILE.unlink()
-                    except Exception:
-                        pass
-            raise RuntimeError(f'百度 OCR 错误 [{code}]: {msg}')
-
-        words = data.get('words_result', [])
-        return [
-            {
-                'text': w.get('words', ''),
-                'location': w.get('location', {}),
-            }
-            for w in words
-        ]
+        lines = []
+        for item in result:
+            # item: [box, text, score]
+            box = item[0]
+            text = item[1]
+            lines.append({
+                'text': text,
+                'location': _box_to_location(box),
+            })
+        return lines
 
 
 # 全局单例
 _client = None
+_client_lock = threading.Lock()
+
 
 def get_client():
-    """获取全局 BaiduOCRClient 单例"""
+    """获取全局 RapidOCRClient 单例"""
     global _client
     if _client is None:
-        _client = BaiduOCRClient()
+        with _client_lock:
+            if _client is None:
+                _client = RapidOCRClient()
     return _client
+
+
+def get_engine_status():
+    """
+    返回引擎状态信息，供 UI 显示
+
+    Returns:
+        dict: {'available': bool, 'message': str}
+    """
+    if RapidOCR is None:
+        return {
+            'available': False,
+            'message': 'RapidOCR 未安装，请在 venv 中运行: pip install rapidocr-onnxruntime',
+        }
+    client = get_client()
+    if client._engine is not None:
+        return {'available': True, 'message': 'RapidOCR 本地引擎已就绪（离线·免Key·无限额）'}
+    # 尝试初始化
+    try:
+        client._ensure_engine()
+        return {'available': True, 'message': 'RapidOCR 本地引擎已就绪（离线·免Key·无限额）'}
+    except Exception as e:
+        return {'available': False, 'message': f'RapidOCR 引擎未就绪: {e}'}
 
 
 # ──────────────────────────────────────────────
@@ -459,3 +379,7 @@ if __name__ == '__main__':
         score = score_watermark_line(text)
         ok = '✓' if (score > 0) == expected else '✗'
         print(f'{ok} [{score:4d}] {"应入选" if expected else "应淘汰"} | {text}')
+
+    print()
+    status = get_engine_status()
+    print(f'引擎状态: {status["message"]}')
