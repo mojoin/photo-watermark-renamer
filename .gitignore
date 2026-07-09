@@ -15,14 +15,9 @@ ENV/
 # ===== 打包产物（PyInstaller） =====
 build/
 dist/
-*.spec
+# *.spec
 
-# ===== 密钥 / 缓存（含 AK、SK、access_token，切勿提交） =====
-baidu_ocr_config.json
-baidu_token_cache.json
-*.token_cache.json
-
-# ===== 日志 =====
+# ===== 运行缓存 =====
 *.log
 
 # ===== 编辑器 / IDE =====
@@ -31,6 +26,7 @@ baidu_token_cache.json
 
 # ===== 本项目专属 =====
 .codebuddy/
+OCR方案对比.md
 
 # ===== 测试图片（个人照片，体积大且含隐私，按需保留） =====
 # text/*.jpg
